@@ -112,6 +112,7 @@ stm32-industrial-protocol-gateway-v2/
 ├── Host/            OTA 上位机（PySide6 + CLI）
 ├── host-computer/   Modbus TCP 上位机（PySide6）
 ├── Test/            Modbus TCP 命令行测试工具
+├── docs/images/     README 使用的接线和界面截图
 └── README.md        本文件
 ```
 
@@ -167,6 +168,10 @@ CAN 接线注意：
 - **两块板的 CAN 收发器必须共地**；
 - 总线两端按需要接 `120Ω` 终端电阻；
 - 两边波特率都是 **500 kbps**。
+
+![实际测试接线](docs/images/hardware-setup.jpg)
+
+*实际测试时的整体接线，包含 F407 网关、F103 下位机、DAPLink、外挂 SPI Flash 模块、CAN 收发器和风扇。*
 
 ### 4.2 烧录 F103 下位机
 
@@ -270,6 +275,14 @@ crc32_OK
 
 `OTA update success, rebooting...` 是 APP 写入 staging、写入 metadata 后的日志；`crc32_OK` 是 Bootloader 完成目标分区搬运和 CRC32 校验后的日志。Host 以后者作为最终确认。
 
+![OTA Host 升级中显示当前运行分区](docs/images/ota-host-query.webp)
+
+*OTA 升级过程中保留启动时查询到的当前运行分区、建议发送的镜像和 metadata；查询按钮在 OTA 期间禁用。*
+
+![OTA Host 升级完成](docs/images/ota-host-success.webp)
+
+*升级完成并收到 Bootloader 的 `crc32_OK` 后，界面提示重新查询当前运行分区。*
+
 Linux 下需要串口权限；Windows 下串口模式需要安装 `pyserial`。更多参数和结果状态见 [Host/README.md](Host/README.md)。
 
 ### 4.6 配置网络
@@ -316,6 +329,10 @@ python3 -m venv .venv
 默认连接 `192.168.0.200:502`。网关 IP 变了的话，需要改 [modbustcp.py](host-computer/modbustcp.py) 里的默认参数。
 
 界面说明和打包流程见 [host-computer/README.md](host-computer/README.md)。
+
+![Modbus 上位机运行界面](docs/images/modbus-host.webp)
+
+*Modbus 上位机运行界面：左侧显示 7 个寄存器，右侧设置风扇转速和 LED，日志区显示操作结果。*
 
 ### 4.8 用命令行测试 Modbus
 
