@@ -1,65 +1,103 @@
 # STM32 工业协议网关
 
-> 一套完整的小系统：**PC 上位机 → F407 网关 → F103 下位机**。  
-> 上位机和网关之间走 Modbus TCP，网关和下位机之间走 CAN。
+> 一套完整的小系统：**Bootloader + F407 网关 + F103 下位机 + PC 工具**。  
+> PC 通过 Modbus TCP 读写 F407 网关；网关把风扇、LED 命令转成 CAN 发给 F103；PC 还可以通过 USART1 对 F407 进行 A/B 分区 OTA 升级。
 
 一句话说明：
 
-> PC 通过网线读写 F407 网关里的寄存器；网关把风扇、LED 命令转成 CAN 发给 F103；F103 执行后回 ACK，并周期上报温度、光照、风扇和 LED 状态。
+> PC 通过网线读写 F407 网关里的寄存器；网关把风扇、LED 命令转成 CAN 发给 F103；F103 执行后回 ACK，并周期上报温度、光照、风扇和 LED 状态。  
+> OTA 时，PC 通过 USART1 把固件发给 F407 APP，APP 写入外挂 SPI Flash staging，再复位由 Bootloader 搬运到另一个 APP 分区。
 
 ---
 
 ## 1. 这个项目是什么
 
-项目分为三个可独立运行的部分：
+项目由以下部分组成：
 
-- `host-computer/`：PC 上位机，Python + PySide6，显示状态、控制风扇和 LED；
-- `gateway-f407/`：F407 网关，运行 FreeRTOS + lwIP，提供 Modbus TCP 服务，同时收发 CAN；
-- `node-f103/`：F103 下位机，裸机运行，接收 CAN 命令，控制风扇/LED，采集传感器。
-
-另外有一个命令行测试工具：
-
+- `Boot/`：网关板 Bootloader，负责读取 metadata、从外挂 SPI Flash 搬运固件并跳转 APP；
+- `gateway-f407/`：F407 网关应用，运行 FreeRTOS + lwIP，提供 Modbus TCP 服务、CAN 收发和 OTA 接收；
+- `node-f103/`：F103 下位机，裸机运行，接收 CAN 命令，控制风扇/LED，采集传感器；
+- `Host/`：**OTA 上位机**，Python + PySide6，同时支持命令行模式；
+- `host-computer/`：**Modbus 上位机**，Python + PySide6，显示状态、控制风扇和 LED；
 - `Test/`：不依赖界面的 Modbus TCP 测试脚本，方便先验证通信。
 
 ### 已经能做什么
 
-- PC 读取 7 个寄存器：温度、光照、风扇转速、LED 状态、命令结果、在线状态、协议版本；
+- PC 读取 7 个 Modbus 寄存器：温度、光照、风扇转速、LED 状态、命令结果、在线状态、协议版本；
 - PC 写风扇转速 `0~3000` 和 LED 状态 `0/1`；
 - F407 把写命令转成 CAN `0x301`；
 - F103 执行命令，回 CAN ACK `0x401`；
 - F103 默认每 3 秒上报状态 `0x101`，每 500 ms 发心跳 `0x201`；
-- F407 缓存下位机状态，PC 读寄存器时直接读缓存。
+- F407 缓存下位机状态，PC 读寄存器时直接读缓存；
+- F407 支持 A/B 双 APP 分区，Bootloader 支持升级成功跳转和失败回退；
+- 通过 USART1 接收 OTA 固件，校验分片 CRC16、整包 CRC32，写入外挂 SPI Flash staging；
+- `Host/` 提供 OTA 固件发送、进度、日志和最终结果判定；
+- 主机侧 OTA 协议与状态机有单元测试。
 
 ### 暂时不做什么
 
-- 不是量产项目，没有登录、权限、加密、OTA；
+- 不是量产项目，没有登录、权限、固件签名、加密；
+- Bootloader 本身不直接提供 UART 下载功能，只负责搬运 APP 写好的 staging 固件；
+- 不支持 Bootloader 自升级；
 - 没有掉电保存，重启后寄存器恢复默认值；
-- 温度/光照目前是 **ADC 原始值**，还没有做传感器标定；
+- 温度和光照目前是 **ADC 原始值**，还没有做传感器标定；
 - 风扇是开环控制，没有测速反馈；
-- 上位机已经可以打包，但打包结果只适用于当前平台，Windows 需要重新打包。
+- 两个 PC 工具目前都可以直接运行 Python 程序，但还没有统一做跨平台打包；
+- OTA 使用外挂 SPI Flash 模块：板载 W25Q 的 MOSI 接在 PA7，与以太网 `ETH_CRS_DV` 冲突，当前由 PA4 拉高停用。
 
-> 这是一个个人项目，先把整条链路跑通，再考虑看门狗、掉电保存、异常恢复这些。
+> 这是一个个人项目，先把整条链路跑通，再考虑看门狗、掉电保存、异常恢复这些产品化功能。
 
 ---
 
 ## 2. 系统结构
 
+### Modbus TCP / CAN 链路
+
 ```text
-PC 上位机 ──Modbus TCP──> F407 网关 ──CAN 500kbps──> F103 下位机
-                                                          │
-                                                          ├─ PWM  → 风扇
-                                                          ├─ GPIO → LED
-                                                          └─ ADC  → 热敏/光敏
+PC Modbus 上位机 ──Modbus TCP──> F407 网关 ──CAN 500kbps──> F103 下位机
+                                                                  │
+                                                                  ├─ PWM  → 风扇
+                                                                  ├─ GPIO → LED
+                                                                  └─ ADC  → 热敏/光敏
 
 F103 ──0x101 状态 / 0x201 心跳 / 0x401 ACK──> F407
 ```
 
-| 部分 | 作用 |
-|---|---|
-| `host-computer` | PC 上位机，读状态、写风扇/LED |
-| `gateway-f407` | Modbus TCP 服务器 + CAN 主站，缓存设备状态 |
-| `node-f103` | CAN 从机，执行命令、采集传感器、回 ACK |
-| `Test` | 命令行 Modbus TCP 测试工具 |
+### OTA 链路
+
+```text
+PC OTA Host ──USART1 115200──> F407 APP
+                                   │
+                                   ├─ 接收分片，校验分片 CRC16
+                                   ├─ 写入外挂 SPI Flash staging
+                                   ├─ 累计并校验整包 CRC32
+                                   ├─ 写 metadata：OTA_Flag=1、next_run=目标分区
+                                   └─ 复位
+                                          │
+                                          ▼
+                                      Bootloader
+                                          │
+                                          ├─ 从 staging 读取
+                                          ├─ 擦除并写入目标 APP 分区
+                                          ├─ 校验整包 CRC32 和向量表
+                                          └─ 写回 metadata 后跳转
+```
+
+PC 上有两个不同的上位机：
+
+- `Host/`：**OTA 升级上位机**，走 USART1；
+- `host-computer/`：**Modbus 状态/控制上位机**，走以太网。
+
+### 组件说明
+
+| 部分 | 运行位置 | 作用 |
+|---|---|---|
+| `Boot/` | F407 内部 Flash `0x08000000` | 启动引导、A/B 分区搬运和 CRC/向量校验 |
+| `gateway-f407/` | F407 APP1/APP2 | Modbus TCP + CAN 网关 + OTA 接收 |
+| `node-f103/` | F103 | CAN 从机、执行器控制、传感器采集 |
+| `Host/` | PC | OTA 固件发送和结果确认 |
+| `host-computer/` | PC | Modbus TCP 状态显示和风扇/LED 控制 |
+| `Test/` | PC | Modbus TCP 命令行测试工具 |
 
 ---
 
@@ -67,20 +105,25 @@ F103 ──0x101 状态 / 0x201 心跳 / 0x401 ACK──> F407
 
 ```text
 stm32-industrial-protocol-gateway-v2/
-├── gateway-f407/   F407 网关
-├── node-f103/      F103 下位机
-├── host-computer/  PC 上位机
-├── Test/           Modbus TCP 测试工具
-└── README.md       本文件
+├── Boot/            F407 网关板 Bootloader（A/B 搬运）
+├── gateway-f407/    F407 网关应用（APP1/APP2）
+├── node-f103/       F103 下位机应用
+├── Host/            OTA 上位机（PySide6 + CLI）
+├── host-computer/   Modbus TCP 上位机（PySide6）
+├── Test/            Modbus TCP 命令行测试工具
+└── README.md        本文件
 ```
 
 各部分的详细说明：
 
+- [Bootloader 说明](Boot/README.md)
 - [F407 网关说明](gateway-f407/README.md)
 - [F103 下位机说明](node-f103/README.md)
+- [OTA Host 说明](Host/README.md)
+- [Modbus 上位机说明](host-computer/README.md)
 - [Modbus 测试工具说明](Test/README.md)
 
-`build/`、`host-computer/.venv/`、`__pycache__/` 是本地产物，不会提交到仓库。
+`build/`、`build_B/`、`Host/.venv/`、`host-computer/.venv/`、`__pycache__/` 是本地产物，不会提交到仓库。
 
 ---
 
@@ -94,7 +137,28 @@ stm32-industrial-protocol-gateway-v2/
 - 两个 CAN 收发器；
 - 网线，PC 和 F407 在同一个网段；
 - DAPLink 或 ST-LINK 下载器；
-- 热敏电阻、光敏电阻、风扇、LED（可选）。
+- 热敏电阻、光敏电阻、风扇、LED（可选）；
+- **外挂 W25Q SPI Flash 模块**，用于 OTA staging。
+
+外挂 SPI Flash 模块接线：
+
+```text
+W25Q 模块：
+  SCK   -> PA5
+  MISO  -> PA6
+  MOSI  -> PB5
+  CS    -> PA0
+  VCC   -> 3.3V
+  GND   -> GND
+```
+
+当前网关板上还有一颗板载 W25Q，它的 MOSI 接 PA7，而 PA7 同时是 RMII 以太网的 `ETH_CRS_DV`。因此：
+
+- **不要用板载 W25Q 做 OTA；**
+- PA4 当前输出高电平，用来停用板载 W25Q；
+- OTA 使用接在 PB5/PA0 的外挂模块。
+
+Bootloader 和 APP 的 SPI1 配置相同：SCK=PA5、MISO=PA6、MOSI=PB5、外挂模块 CS=PA0。
 
 CAN 接线注意：
 
@@ -103,33 +167,105 @@ CAN 接线注意：
 - 总线两端按需要接 `120Ω` 终端电阻；
 - 两边波特率都是 **500 kbps**。
 
-### 4.2 烧录固件
-
-F103 下位机：
+### 4.2 烧录 F103 下位机
 
 ```bash
 cd node-f103
 python3 .scripts/build.py
 python3 .scripts/flash.py
+cd ..
 ```
 
-F407 网关：
+如果提示找不到 `arm-none-eabi-gcc`，先把工具链的 `bin` 目录加入 `PATH`。
+
+### 4.3 烧录 Bootloader 和网关 APP A
+
+网关应用现在链接在 APP1 分区，必须和 Bootloader 配合使用。第一次使用或重新分区后，先烧录 `Boot/`：
+
+```bash
+cd Boot
+python3 .scripts/build.py
+python3 .scripts/flash.py
+cd ..
+```
+
+然后编译并烧录 APP A：
 
 ```bash
 cd gateway-f407
 python3 .scripts/build.py
 python3 .scripts/flash.py
+cd ..
 ```
 
-默认使用 DAPLink。ST-LINK 加 `--probe stlink`：
+默认 `APP_SLOT=A`，APP 烧录到 APP1（`0x08020000`）。`Boot/` 默认已经适配网关板的外部 Flash 引脚。
+
+如果板子里残留旧的 OTA metadata，首次测试前可以先擦除 metadata 扇区（扇区 4，`0x08010000`），避免 Bootloader 按旧状态处理：
+
+```bash
+openocd -f interface/cmsis-dap.cfg \
+  -c "transport select swd" -c "adapter speed 100" \
+  -f target/stm32f4x.cfg \
+  -c "init" -c "reset halt" \
+  -c "flash erase_sector 0 4 4" \
+  -c "reset run" -c "shutdown"
+```
+
+如果需要使用 ST-LINK，在 `Boot/` 或 `gateway-f407/` 目录下执行：
 
 ```bash
 python3 .scripts/flash.py --probe stlink
 ```
 
-如果提示找不到 `arm-none-eabi-gcc`，先把工具链的 `bin` 目录加到 `PATH`。
+### 4.4 构建网关 APP B 的 OTA 镜像
 
-### 4.3 配置网络
+当前运行 APP A 时，OTA 目标分区是 APP2；需要准备一份按 `APP_SLOT=B` 链接的 `.bin`：
+
+```bash
+cd gateway-f407
+cmake -S . -B build_B --fresh -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake \
+  -DAPP_SLOT=B
+cmake --build build_B
+arm-none-eabi-objcopy -O binary build_B/gateway-f407.elf build_B/gateway-f407.bin
+cd ..
+```
+
+生成的文件是 Host 发送的原始固件镜像：
+
+```text
+gateway-f407/build_B/gateway-f407.bin
+```
+
+### 4.5 用 OTA Host 升级
+
+OTA Host 是 `Host/`，不是 `host-computer/`。GUI 需要 PySide6，命令行模式不依赖 GUI：
+
+```bash
+cd Host
+python3 ota_host.py
+```
+
+命令行升级（同样在 `Host` 目录执行）：
+
+```bash
+python3 ota_host.py --cli --port /dev/ttyACM0 \
+  --image ../gateway-f407/build_B/gateway-f407.bin
+```
+
+GUI 中或命令行中的串口对应网关的 **USART1**（115200 8N1）。正常升级时，应依次看到：
+
+```text
+OTA update success, rebooting...
+crc32_OK
+```
+
+`OTA update success, rebooting...` 是 APP 写入 staging、写入 metadata 后的日志；`crc32_OK` 是 Bootloader 完成目标分区搬运和 CRC32 校验后的日志。Host 以后者作为最终确认。
+
+Linux 下需要串口权限；Windows 下串口模式需要安装 `pyserial`。更多参数和结果状态见 [Host/README.md](Host/README.md)。
+
+### 4.6 配置网络
 
 F407 默认地址：
 
@@ -145,7 +281,7 @@ PC 网卡配成同一网段，例如：
 PC: 192.168.0.100/24
 ```
 
-先确认能 ping 通：
+确认能 ping 通：
 
 ```bash
 ping 192.168.0.200
@@ -153,7 +289,7 @@ ping 192.168.0.200
 
 网关没有做 DHCP，也没有做网线热插拔检查，建议**先插好网线再上电**。
 
-### 4.4 运行上位机
+### 4.7 运行 Modbus 上位机
 
 第一次运行需要装依赖：
 
@@ -170,11 +306,11 @@ python3 -m venv .venv
 .venv/bin/python main.py
 ```
 
-默认连接 `192.168.0.200:502`。网关 IP 变了的话，改 [modbustcp.py](host-computer/modbustcp.py) 里的默认参数。
+默认连接 `192.168.0.200:502`。网关 IP 变了的话，需要改 [modbustcp.py](host-computer/modbustcp.py) 里的默认参数。
 
 界面说明和打包流程见 [host-computer/README.md](host-computer/README.md)。
 
-### 4.5 用命令行测试
+### 4.8 用命令行测试 Modbus
 
 在仓库根目录执行：
 
@@ -254,47 +390,124 @@ F407 连续 1.5 秒没收到 `0x201`，会把 `online` 置为 1（离线）。
 
 ---
 
-## 6. 各部分说明
+## 6. OTA 升级机制
 
-| 目录 | 是什么 | 详细说明 |
-|---|---|---|
-| `gateway-f407/` | F407 网关，FreeRTOS + lwIP，Modbus TCP 服务器 + CAN 主站 | [README](gateway-f407/README.md) |
-| `node-f103/` | F103 下位机，裸机 CAN 从机，控制风扇/LED、采集 ADC | [README](node-f103/README.md) |
-| `host-computer/` | PC 上位机，PySide6 界面 | [README](host-computer/README.md) |
-| `Test/` | 命令行 Modbus TCP 测试工具 | [README](Test/README.md) |
+### 6.1 Flash 分区
+
+| 区域 | 起始地址 | 结束地址（不含） | 大小 |
+|---|---|---|---|
+| Bootloader | `0x08000000` | `0x08010000` | 64 KiB |
+| Metadata | `0x08010000` | `0x08020000` | 64 KiB |
+| APP1 | `0x08020000` | `0x08080000` | 384 KiB |
+| APP2 | `0x08080000` | `0x080E0000` | 384 KiB |
+| Save（预留） | `0x080E0000` | `0x08100000` | 128 KiB |
+
+外挂 SPI Flash 的 staging 区从地址 `0x000000` 开始，不使用文件系统，直接按偏移存放固件有效 payload。
+
+### 6.2 Metadata
+
+metadata 位于内部 Flash `0x08010000`，包含 5 个 32 位字段：
+
+| 字段 | 含义 |
+|---|---|
+| `image_size` | 有效固件大小，不包含 CRC32 字段 |
+| `image_crc32` | 整包 CRC32，算法为 CRC-32/MPEG-2 |
+| `firmware_version` | 固件版本；当前固定为 0 |
+| `OTA_Flag` | 0=无待升级；1=有待升级 |
+| `next_run` | 下一个 Bootloader 目标分区：1=APP1，2=APP2 |
+
+APP 准备升级时写入：
+
+```text
+OTA_Flag = 1
+next_run = 另一个分区
+image_size = 本次固件大小
+image_crc32 = 整包 CRC32
+firmware_version = 0
+```
+
+Bootloader 成功后写回 `OTA_Flag=0`、`next_run=目标分区`；失败时写回 `OTA_Flag=0`、`next_run=回退分区`，再跳回可用的 APP。
+
+### 6.3 升级流程
+
+1. 当前 APP 通过 USART1 接收 Host 的固件；
+2. APP 按分片校验 CRC16，把有效 payload 写入外挂 Flash staging；
+3. 全部 payload 收完后校验整包 CRC32，读取 EOT；
+4. APP 写 metadata（`OTA_Flag=1`、`next_run=另一分区`），打印日志并复位；
+5. Bootloader 读取 metadata，擦除目标 APP 分区一次，从 staging 按 1 KiB 分块搬运；
+6. Bootloader 校验整包 CRC32 和目标 APP 向量表；
+7. 成功则写回 metadata 并跳转目标 APP；失败则跳回升级前的 APP 分区。
+
+只有当 APP1、APP2 的向量表都无效时，Bootloader 才会停留在启动状态；metadata 写入失败时会打印日志并尽量跳转可用 APP。
+
+### 6.4 协议摘要
+
+```text
+开始:      AA 55
+固件大小:  4 字节小端
+分片:      seq(2 LE) + length(4 LE) + payload + crc16(2 LE)
+整包:      4 字节 CRC32（小端）
+结束:      AA 55 04 00 00 00 31 4E (EOT)
+```
+
+- 分片 CRC16：CRC-16/CCITT-FALSE，默认只覆盖 payload；
+- 整包 CRC32：CRC-32/MPEG-2；
+- start/size 使用 `seq=0`，分片使用各自序号；
+- ACK/NACK：`AA 55 type seq(2) status crc16(2)`；
+- EOT 不回复任何帧；
+- APP 的 OTA 日志和 Bootloader 的搬运日志都通过 USART1 输出。
+
+更多协议、Host 参数和测试方式见 [Boot/README.md](Boot/README.md)、[Host/README.md](Host/README.md) 和 [gateway-f407/README.md](gateway-f407/README.md)。
 
 ---
 
-## 7. 文档
+## 7. 各部分说明
 
+| 目录 | 说明 | 文档 |
+|---|---|---|
+| `Boot/` | 网关板 Bootloader 副本 | [Boot/README.md](Boot/README.md) |
+| `gateway-f407/` | F407 网关应用（APP1/APP2） | [gateway-f407/README.md](gateway-f407/README.md) |
+| `node-f103/` | F103 下位机 | [node-f103/README.md](node-f103/README.md) |
+| `Host/` | OTA 上位机 | [Host/README.md](Host/README.md) |
+| `host-computer/` | Modbus TCP 上位机 | [host-computer/README.md](host-computer/README.md) |
+| `Test/` | Modbus TCP 命令行测试 | [Test/README.md](Test/README.md) |
+
+---
+
+## 8. 文档
+
+- [Bootloader 说明](Boot/README.md)
 - [F407 网关说明](gateway-f407/README.md)
 - [F103 下位机说明](node-f103/README.md)
-- [CAN 协议和 Modbus 寄存器](gateway-f407/docs/protocol.md)
-- [PC 上位机说明](host-computer/README.md)
+- [OTA Host 说明](Host/README.md)
+- [Modbus 上位机说明](host-computer/README.md)
 - [Modbus TCP 测试工具](Test/README.md)
+- [CAN 协议和 Modbus 寄存器](gateway-f407/docs/protocol.md)
 
 ---
 
-## 8. 当前状态
+## 9. 当前状态
 
-已经完成：
+已经完成并验证：
 
+- Bootloader 启动、A/B 分区搬运、整包 CRC32 校验、向量表校验和 metadata 写回；
+- 通过 USART1 进行的正常 A/B OTA 升级；
+- OTA Host 的 GUI、命令行模式和主机侧单元测试；
 - F407 网关的 Modbus TCP 服务、设备缓存、CAN 收发；
 - F103 的状态帧、心跳、ACK、风扇 PWM 和 LED 控制；
-- PC 上位机源码；
-- 命令行 Modbus 测试工具；
-- F103 和 F407 的编译、烧录脚本。
+- Modbus 上位机源码、命令行测试工具和编译/烧录脚本。
 
 还需要继续做：
 
-- 上位机跨平台打包（当前 Linux 包不能在 Windows 上直接运行）；
+- 两个 PC 工具的跨平台打包（当前 Linux 包不能直接在 Windows 上运行）；
 - 温度/光照传感器标定；
 - 风扇测速和闭环控制；
-- 看门狗、掉电保存、异常恢复。
+- 看门狗、掉电保存、异常恢复；
+- 固件版本管理、签名和加密等产品化功能。
 
 ---
 
-## 9. 常见问题
+## 10. 常见问题
 
 ### ping 不通网关
 
@@ -320,11 +533,38 @@ F407 连续 1.5 秒没收到 `0x201`，会把 `online` 置为 1（离线）。
 - CAN 线有没有接好；
 - F103 是不是停在 `Error_Handler()`。
 
-### 上位机连接失败
+### Modbus 上位机连接失败
 
 - 先确认 `ping 192.168.0.200` 能通；
 - 确认 F407 已经启动；
 - 确认 [modbustcp.py](host-computer/modbustcp.py) 里的 IP 和端口；
 - 先启动网关，再打开上位机。
+
+### OTA 后不启动或反复回到 Bootloader
+
+- 确认已经烧录 `Boot/` 中的 Bootloader，不能只烧网关 APP；
+- 确认 APP A 烧录在 APP1，且 `APP_SLOT` 和 `next_run` 对应；
+- 检查 metadata 是否残留旧状态；
+- 确认 `Boot/` 使用的是网关板副本，而不是其他板子的旧 Bootloader。
+
+### OTA 显示 `crc32_error` 或升级失败
+
+- 确认外挂 W25Q 模块接在 PA5/PA6/PB5/PA0；
+- 确认 PA4 保持高电平，板载 W25Q 不参与选中；
+- 确认 Bootloader 和 APP 使用的是同一组 SPI1 引脚；
+- 确认发送的 `.bin` 是按目标槽位 `APP_SLOT` 编译的；
+- 确认 USART1 没有被其他程序占用。
+
+### Host 无法启动 GUI
+
+- 安装 PySide6：`pip install PySide6`；
+- 无桌面环境时使用 `python3 Host/ota_host.py --cli ...`；
+- Windows 下串口模式需要 `pip install pyserial`；
+- Linux 下如果打不开 `/dev/ttyACM0`，检查 `dialout` 组和设备路径。
+
+### 两个上位机搞混了
+
+- `Host/`：OTA 升级，走 USART1；
+- `host-computer/`：Modbus TCP 状态/控制，走以太网。
 
 更多问题见各子项目的 README。
