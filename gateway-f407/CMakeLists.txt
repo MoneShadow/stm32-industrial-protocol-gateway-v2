@@ -88,6 +88,21 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/protocol/can_app.c
     ${CMAKE_SOURCE_DIR}/protocol/modbus_tcp.c
     ${CMAKE_SOURCE_DIR}/protocol/modbus_pdu.c
+    # updata
+    ${CMAKE_SOURCE_DIR}/updata/uart_printf.c
+    ${CMAKE_SOURCE_DIR}/updata/bsp/flash.c
+    ${CMAKE_SOURCE_DIR}/updata/bsp/metadata.c
+    ${CMAKE_SOURCE_DIR}/updata/bsp/w25q64.c
+    ${CMAKE_SOURCE_DIR}/updata/crc/crc32.c
+    ${CMAKE_SOURCE_DIR}/updata/crc/crc16.c
+    ${CMAKE_SOURCE_DIR}/updata/image_buffer/image_buffer.c
+    ${CMAKE_SOURCE_DIR}/updata/uart_rx/uart_rx.c
+    ${CMAKE_SOURCE_DIR}/updata/uart_rx/uart_rx_hal.c
+    ${CMAKE_SOURCE_DIR}/updata/protocol/firmware_fragment.c
+    ${CMAKE_SOURCE_DIR}/updata/protocol/firmware_response.c
+    ${CMAKE_SOURCE_DIR}/updata/protocol/firmware_response_hal.c
+    ${CMAKE_SOURCE_DIR}/updata/protocol/firmware_package.c
+    ${CMAKE_SOURCE_DIR}/updata/ota/ota_task.c
 )
 
 # 三方部分编入源码
@@ -125,12 +140,61 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/app
     ${CMAKE_SOURCE_DIR}/gateway
     ${CMAKE_SOURCE_DIR}/protocol
+    # updata
+    ${CMAKE_SOURCE_DIR}/updata
+    ${CMAKE_SOURCE_DIR}/updata/crc
+    ${CMAKE_SOURCE_DIR}/updata/bsp
+    ${CMAKE_SOURCE_DIR}/updata/image_buffer
+    ${CMAKE_SOURCE_DIR}/updata/uart_rx
+    ${CMAKE_SOURCE_DIR}/updata/protocol
+    ${CMAKE_SOURCE_DIR}/updata/ota
 )
+
+# --------------------------------- User Add ---------------------------------
+set(APP_SLOT "A" CACHE STRING "APP slot: A or B")
+set_property(CACHE APP_SLOT PROPERTY STRINGS A B)
+
+if(APP_SLOT STREQUAL "A")
+    set(APP_BASE   0x08020000)   # 按实际的 APP1 起始地址
+    set(APP_OFFSET 0x00020000)   # APP_BASE - 0x08000000
+elseif(APP_SLOT STREQUAL "B")
+    set(APP_BASE   0x08080000)   # 按实际的 APP2 起始地址
+    set(APP_OFFSET 0x00080000)
+else()
+    message(FATAL_ERROR "APP_SLOT must be A or B")
+endif()
+
+set(APP_SIZE 0x60000)            # 384K，按的分区大小
+# --------------------------------- User Add ---------------------------------
 
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined symbols
+    # --------------------------------- User Add ---------------------------------
+    APP_BASE_ADDR=${APP_BASE}
+    APP_OFFSET=${APP_OFFSET}
+    APP_SLOT_${APP_SLOT}=1       # 生成 APP_SLOT_A 或 APP_SLOT_B
+    APP_SIZE_ADDR=${APP_SIZE}
+    # --------------------------------- User Add ---------------------------------
 )
+
+# --------------------------------- User Add ---------------------------------
+# 注意：system_stm32f4xx.c 被编译进 cmake/stm32cubemx 里的 STM32_Drivers
+# OBJECT 库，不在 APP_LED_TEST 这个可执行目标里。
+# 所以 USER_VECT_TAB_ADDRESS / VECT_TAB_OFFSET 必须也加给 STM32_Drivers，
+# 否则 SystemInit() 里的 SCB->VTOR 重定位代码会被 #if 编译掉。
+target_compile_definitions(STM32_Drivers PRIVATE
+    USER_VECT_TAB_ADDRESS          # 让 SystemInit 编译 VTOR 重定位代码
+    VECT_TAB_OFFSET=${APP_OFFSET}  # SystemInit 用的偏移
+)
+# 注意：-T 链接脚本已经由 cmake/gcc-arm-none-eabi.cmake 全局指定，
+# 这里不要再加 -T，否则同一个脚本会被 ld 加载两次报
+# "linker script file ... appears multiple times"。
+target_link_options(${PROJECT_NAME} PRIVATE
+    -Wl,--defsym=APP_BASE=${APP_BASE}
+    -Wl,--defsym=APP_SIZE=${APP_SIZE}
+)
+# --------------------------------- User Add ---------------------------------
 
 # Remove wrong libob.a library dependency when using cpp files
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)

@@ -57,6 +57,8 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define SPI1_CSS_Pin GPIO_PIN_0
+#define SPI1_CSS_GPIO_Port GPIOA
 #define LED_Green_Pin GPIO_PIN_2
 #define LED_Green_GPIO_Port GPIOB
 

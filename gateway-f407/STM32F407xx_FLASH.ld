@@ -52,12 +52,53 @@
 /* Entry Point */
 ENTRY(Reset_Handler)
 
+/*
+ * V2 internal Flash partition (end addresses are exclusive):
+ *
+ *   Bootloader   0x08000000 - 0x0800FFFF  (64 KiB, Sector 0-3)
+ *   Metadata     0x08010000 - 0x0801FFFF  (64 KiB, Sector 4)
+ *   Application1 0x08020000 - 0x0807FFFF  (384 KiB, Sector 5-7)
+ *   Application2 0x08080000 - 0x080DFFFF  (384 KiB, Sector 8-10)
+ *   Save         0x080E0000 - 0x080FFFFF  (128 KiB, Sector 11)
+ */
+BOOT_FLASH_ORIGIN   = 0x08000000;
+BOOT_FLASH_END      = 0x08010000;
+BOOT_FLASH_LENGTH   = 64K;
+
+META_FLASH_ORIGIN   = BOOT_FLASH_END;
+META_FLASH_END      = 0x08020000;
+META_FLASH_LENGTH   = 64K;
+
+APP1_FLASH_ORIGIN   = META_FLASH_END;
+APP1_FLASH_END      = 0x08080000;
+APP1_FLASH_LENGTH   = 384K;
+
+APP2_FLASH_ORIGIN   = APP1_FLASH_END;
+APP2_FLASH_END      = 0x080E0000;
+APP2_FLASH_LENGTH   = 384K;
+
+SAVE_FLASH_ORIGIN   = APP2_FLASH_END;
+SAVE_FLASH_END      = 0x08100000;
+SAVE_FLASH_LENGTH   = 128K;
+
+/* Symbols used by updata/memory.h */
+__boot_flash_start__ = BOOT_FLASH_ORIGIN;
+__boot_flash_end__   = BOOT_FLASH_END;
+__metadata_flash_start__ = META_FLASH_ORIGIN;
+__metadata_flash_end__   = META_FLASH_END;
+__app1_flash_start__ = APP1_FLASH_ORIGIN;
+__app1_flash_end__   = APP1_FLASH_END;
+__app2_flash_start__ = APP2_FLASH_ORIGIN;
+__app2_flash_end__   = APP2_FLASH_END;
+__save_flash_start__ = SAVE_FLASH_ORIGIN;
+__save_flash_end__   = SAVE_FLASH_END;
+
 /* Specify the memory areas */
 MEMORY
 {
 RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 128K
 CCMRAM (xrw)      : ORIGIN = 0x10000000, LENGTH = 64K
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 1024K
+FLASH (rx)      : ORIGIN = APP_BASE, LENGTH = APP_SIZE
 }
 
 /* Highest address of the user mode stack */

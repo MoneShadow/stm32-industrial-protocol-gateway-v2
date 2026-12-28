@@ -9,12 +9,22 @@
 #include "gateway.h"
 #include "command_manager.h"
 
+#include "ota_task.h"
+
 void TestTask(void *arg) {
     (void)arg;
     for (;;) {
         /* 用你的 LED 或 UART 证明任务在跑 */
         HAL_GPIO_TogglePin(LED_Green_GPIO_Port, LED_Green_Pin);
         vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+void UpdataTask(void *arg) {
+    (void)arg;
+    for (;;) {
+        ota_task();
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
@@ -42,5 +52,8 @@ void InitTask(void *arg) {
     xTaskCreate(CommandTask, "cmd", 768, NULL, 2, NULL);
     xTaskCreate(NetServerTask, "net", 768, NULL, 2, NULL);
     xTaskCreate(EthInputTask, "ethin", 512, NULL, 2, NULL);
+    if (xTaskCreate(UpdataTask, "updata", (1024 * 2), NULL, 2, NULL) != pdPASS) {
+        Error_Handler();
+    }
     vTaskDelete(NULL);
 }
