@@ -329,3 +329,74 @@ class OtaUpdater:
         self.transport.write(proto.EOT_FRAME)
 
         return self._finish()
+
+
+def describe_running_info(info: proto.RunningInfo) -> str:
+    """把设备返回的运行分区/metadata 格式化成界面和 CLI 可读文本。"""
+    lines = []
+    if info.running_partition in (1, 2):
+        lines.append(f"当前运行分区：{proto.partition_name(info.running_partition)}")
+        target = 3 - info.running_partition
+        lines.append(f"建议发送的 OTA 镜像：{proto.partition_name(target)} 固件")
+    else:
+        lines.append("当前运行分区：未知")
+
+    if info.metadata_valid:
+        next_run = proto.partition_name(info.next_run)
+        if info.next_run not in (1, 2):
+            next_run = f"未知（{info.next_run}）"
+        lines.append(
+            "metadata："
+            f"image_size={info.image_size} "
+            f"image_crc32=0x{info.image_crc32:08X} "
+            f"version={info.firmware_version} "
+            f"OTA_Flag={info.ota_flag} "
+            f"next_run={next_run}")
+        if info.ota_flag == 1:
+            lines.append(
+                "注意：设备存在待升级标志 OTA_Flag=1，请先完成当前升级。")
+    else:
+        lines.append("metadata：读取失败")
+
+    return "\n".join(lines)
+
+
+def query_running_info(transport, *, timeout: float = 1.0,
+                       cancel_event=None) -> proto.RunningInfo:
+    """向当前运行的 APP 查询运行分区和 metadata。"""
+    if cancel_event is not None and cancel_event.is_set():
+        raise OtaError("分区查询已取消")
+
+    transport.flush_input()
+    transport.write(proto.METADATA_QUERY)
+
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OtaError("分区查询已取消")
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise OtaTimeoutError("等待当前运行分区查询响应超时")
+
+        transport.wait_readable(min(0.05, remaining))
+        data = transport.read_available()
+        if not data:
+            continue
+
+        buf.extend(data)
+        while True:
+            index = buf.find(b"\n")
+            if index < 0:
+                break
+            raw = bytes(buf[:index]).rstrip(b"\r")
+            del buf[:index + 1]
+            line = raw.decode("utf-8", "replace")
+            pos = line.find(proto.METADATA_QUERY_PREFIX)
+            if pos >= 0:
+                try:
+                    return proto.parse_running_info_line(line[pos:])
+                except proto.ProtocolError as exc:
+                    raise OtaError(f"分区查询响应解析失败: {exc}") from exc

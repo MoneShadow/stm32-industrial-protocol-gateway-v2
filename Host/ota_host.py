@@ -12,6 +12,8 @@ from ota_client import (
     STATUS_UNKNOWN,
     STATUS_VERIFIED,
     OtaUpdater,
+    describe_running_info,
+    query_running_info,
 )
 from ota_protocol import ImageValidationError, MAX_IMAGE_SIZE, inspect_image
 from serial_transport import SerialTransport, list_serial_ports
@@ -39,6 +41,33 @@ def _exit_code_for_status(status: str) -> int:
     if status in (STATUS_ACCEPTED, STATUS_UNKNOWN):
         return 2
     return 1
+
+
+def run_query_cli(args) -> int:
+    """通过串口读取当前运行分区和 metadata，不发送固件。"""
+    if not args.port:
+        print("查询模式必须指定 --port", file=sys.stderr)
+        print("可用串口: " + (", ".join(list_serial_ports()) or "无"), file=sys.stderr)
+        return 1
+
+    transport = None
+    try:
+        transport = SerialTransport(args.port, args.baud)
+        info = query_running_info(transport, timeout=args.query_timeout)
+    except KeyboardInterrupt:
+        print("\n用户中断。")
+        return 130
+    except Exception as exc:
+        print(f"查询失败: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if transport is not None:
+            transport.close()
+
+    print(f"串口: {args.port} @ {args.baud}")
+    print(describe_running_info(info))
+    print("查询成功。")
+    return 0
 
 
 def run_cli(args) -> int:
@@ -126,9 +155,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="STM32 OTA 上位机（AA55 / 分片 CRC16 / 整包 CRC32 / EOT）")
     parser.add_argument("--cli", action="store_true",
                         help="命令行模式；不指定则启动 GUI")
+    parser.add_argument("--query", action="store_true",
+                        help="查询当前运行分区和 metadata 后退出，不需要 --image；隐含命令行模式")
     parser.add_argument("--port", help="串口设备，例如 /dev/ttyACM0")
     parser.add_argument("--baud", type=int, default=115200, help="波特率")
     parser.add_argument("--image", help="固件 .bin 文件路径")
+    parser.add_argument("--query-timeout", type=float, default=1.0,
+                        help="查询当前运行分区的超时秒数（默认 1.0）")
     parser.add_argument("--max-image-size", type=lambda x: int(x, 0),
                         default=MAX_IMAGE_SIZE, help="允许的最大固件字节数")
     parser.add_argument("--start-timeout", type=float, default=3.0)
@@ -141,6 +174,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_arg_parser()
     args = parser.parse_args()
+
+    if args.query:
+        if args.image:
+            print("--query 模式不能同时指定 --image", file=sys.stderr)
+            return 1
+        return run_query_cli(args)
 
     if args.cli:
         return run_cli(args)

@@ -63,6 +63,39 @@ class ProtocolTest(unittest.TestCase):
         with self.assertRaises(proto.ImageValidationError):
             proto.inspect_image(struct.pack("<II", 0x20020000, 0x08010001))
 
+    def test_parse_running_info_line(self):
+        info = proto.parse_running_info_line(
+            "QMETA running=2 next_run=2 ota_flag=0 image_size=155800 "
+            "image_crc32=0xFA509736 version=0 meta_ok=1")
+        self.assertEqual(info.running_partition, 2)
+        self.assertEqual(info.next_run, 2)
+        self.assertEqual(info.ota_flag, 0)
+        self.assertEqual(info.image_size, 155800)
+        self.assertEqual(info.image_crc32, 0xFA509736)
+        self.assertEqual(info.firmware_version, 0)
+        self.assertTrue(info.metadata_valid)
+
+    def test_parse_running_info_rejects_bad_line(self):
+        base = ("QMETA running=1 next_run=2 ota_flag=0 image_size=10 "
+                "image_crc32=0x1234 version=0 meta_ok=1")
+        bad_lines = (
+            base.replace("QMETA ", "OTHER "),
+            base.replace(" meta_ok=1", ""),
+            base.replace("running=1", "running=3"),
+            base.replace("meta_ok=1", "meta_ok=2"),
+            base.replace("image_size=10", "image_size=oops"),
+            base + " bare",
+        )
+        for line in bad_lines:
+            with self.subTest(line=line):
+                with self.assertRaises(proto.ProtocolError):
+                    proto.parse_running_info_line(line)
+
+    def test_running_partition_name(self):
+        self.assertEqual(proto.partition_name(1), "APP1（A）")
+        self.assertEqual(proto.partition_name(2), "APP2（B）")
+        self.assertEqual(proto.partition_name(0), "未知")
+
 
 if __name__ == "__main__":
     unittest.main()

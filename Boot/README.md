@@ -12,7 +12,7 @@ Bootloader 运行在内部 Flash 起始地址 `0x08000000`，负责：
 
 网关板 SPI1 引脚：SCK=PA5，MISO=PA6，MOSI=PB5，外挂 Flash 模块 CS=PA0；PA4 保持高电平，用于停用板载 W25Q。
 
-Bootloader **不包含串口下载逻辑**，固件的接收和 staging 写入由 [APP](../gateway-f407/README.md) 完成。
+Bootloader **不包含串口下载逻辑**，固件的接收和 staging 写入由 [APP](../gateway-f407/README.md) 完成。Bootloader 跳转 APP 后不再运行，因此运行分区查询也由当前 APP 响应，Bootloader 不解析 `QMETA`。
 
 ## 目录与模块
 
@@ -95,6 +95,15 @@ metadata 结构、`OTA_Flag` 和 `next_run` 的含义见 `gateway-f407/updata/bs
 - `metadata_write()` 失败时会打印日志，但仍继续跳转目标/回退 APP；只有两个 APP 向量表都无效才停在 Bootloader；
 - 无待升级时，`next_run` 指向的分区无效则尝试另一个有效分区；
 - 待升级但 `next_run` 非法时，会尝试启动有效的 APP 并清理 OTA 标志。
+
+## 当前运行分区查询
+
+Bootloader 在启动阶段会读取 metadata，但不会通过串口提供分区查询。Host 的 `QMETA\r\n` 由当前运行的 APP 在其 OTA 任务空闲时响应：
+
+- 当前分区优先通过 APP 的 `SCB->VTOR` 判断，异常时按编译时的 `APP_SLOT` 回退；
+- 返回内容包括当前运行分区和 Bootloader 使用的同一份 metadata；
+- Host 根据当前运行分区选择下一份 A/B 镜像；当前运行 APP1 时发送 APP2 镜像，当前运行 APP2 时发送 APP1 镜像；
+- 查询协议细节见 [APP README](../gateway-f407/README.md#运行分区查询)。
 
 ## 编译和烧录
 

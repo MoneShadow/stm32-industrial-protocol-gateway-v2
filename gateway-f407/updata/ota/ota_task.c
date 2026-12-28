@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "stm32f4xx_hal.h"
@@ -13,6 +14,7 @@
 #include "firmware_package.h"
 #include "firmware_response_hal.h"
 #include "image_buffer.h"
+#include "memory.h"
 #include "metadata.h"
 #include "uart_rx.h"
 #include "w25q64.h"
@@ -47,6 +49,10 @@
     (FIRMWARE_FRAGMENT_HEADER_SIZE + FIRMWARE_FRAGMENT_MAX_PAYLOAD + \
      FIRMWARE_FRAGMENT_CRC_SIZE)
 
+#define OTA_QUERY_TOKEN "QMETA"
+#define OTA_QUERY_TOKEN_LEN (sizeof(OTA_QUERY_TOKEN) - 1U)
+#define OTA_QUERY_RESPONSE_SIZE 192U
+
 typedef enum {
     OTA_STATE_IDLE = 0,
     OTA_STATE_WAIT_SIZE,
@@ -65,6 +71,10 @@ static ota_state_t s_state;
 /* UART 回调只置事件标志，真正的 ACK/擦除/写 Flash 都在 ota_task 里做 */
 static volatile uint8_t s_events;
 static volatile uint32_t s_event_size;
+
+/* 串口分区查询：UART 回调只置位，真正的读取/应答在 ota_task 里做 */
+static volatile bool s_query_pending;
+static uint8_t s_query_match;
 
 static uint32_t s_image_size;
 static uint32_t s_remaining;
@@ -87,6 +97,98 @@ static uint8_t s_package_crc_bytes[4];
 static size_t s_package_crc_fill;
 static uint8_t s_eot_bytes[FIRMWARE_PACKAGE_EOT_FRAME_SIZE];
 static size_t s_eot_fill;
+
+/**
+  * @brief  读取当前运行分区和 metadata
+  * @param  info 输出信息
+  * @retval bool true: 参数有效；false: info 为空
+  * @note   当前运行分区优先由 SCB->VTOR 判断，异常时回退到编译时 APP_SLOT；
+  *         metadata 通过原有的 metadata_read() 读取。
+  */
+bool ota_get_running_info(ota_running_info_t *info)
+{
+    metadata_info_t metadata;
+    metadata_status_t status;
+    uint32_t running = OTA_PARTITION_UNKNOWN;
+
+    if (info == NULL) {
+        return false;
+    }
+
+    const uint32_t vtor = SCB->VTOR;
+    if ((vtor >= APP1_FLASH_START) && (vtor < APP1_FLASH_END)) {
+        running = OTA_PARTITION_APP1;
+    } else if ((vtor >= APP2_FLASH_START) && (vtor < APP2_FLASH_END)) {
+        running = OTA_PARTITION_APP2;
+    }
+
+#if defined(APP_SLOT_A)
+    if (running == OTA_PARTITION_UNKNOWN) {
+        running = OTA_PARTITION_APP1;
+    }
+#elif defined(APP_SLOT_B)
+    if (running == OTA_PARTITION_UNKNOWN) {
+        running = OTA_PARTITION_APP2;
+    }
+#endif
+
+    info->running_partition = running;
+    info->image_size = 0U;
+    info->image_crc32 = 0U;
+    info->firmware_version = 0U;
+    info->ota_flag = 0U;
+    info->next_run = 0U;
+    info->metadata_valid = 0U;
+
+    status = metadata_read(&metadata);
+    if (status == METADATA_STATUS_OK) {
+        info->image_size = metadata.image_size;
+        info->image_crc32 = metadata.image_crc32;
+        info->firmware_version = metadata.firmware_version;
+        info->ota_flag = metadata.OTA_Flag;
+        info->next_run = metadata.next_run;
+        info->metadata_valid = 1U;
+    }
+
+    return true;
+}
+
+/**
+  * @brief  检测 ASCII 查询命令 "QMETA"
+  * @param  data UART 收到的数据
+  * @param  len  数据长度
+  * @retval void
+  * @note   在 UART 中断/DMA 回调上下文执行；只记录匹配状态和待处理标志。
+  */
+static void ota_query_feed(const uint8_t *data, size_t len)
+{
+    for (size_t i = 0U; i < len; ++i) {
+        const uint8_t ch = data[i];
+        if (ch == (uint8_t)OTA_QUERY_TOKEN[s_query_match]) {
+            s_query_match++;
+            if (s_query_match >= OTA_QUERY_TOKEN_LEN) {
+                s_query_match = 0U;
+                s_query_pending = true;
+            }
+        } else {
+            s_query_match =
+                (ch == (uint8_t)OTA_QUERY_TOKEN[0]) ? 1U : 0U;
+        }
+    }
+}
+
+/**
+  * @brief  OTA 串口数据统一入口
+  * @param  data UART 收到的数据
+  * @param  len  数据长度
+  * @retval void
+  * @note   查询命令不含 AA55，固件包解析器会忽略它；OTA 数据仍原样交给包解析器。
+  */
+static void ota_uart_data_handler(const uint8_t *data, size_t len)
+{
+    ota_query_feed(data, len);
+    firmware_package_feed(data, len);
+}
 
 /**
   * @brief  OTA 事件回调，在 UART 中断/DMA 回调上下文执行
@@ -166,6 +268,37 @@ static void ota_log(const char *message)
                             (uint8_t *)message,
                             (uint16_t)length,
                             1000U);
+}
+
+/**
+  * @brief  通过 OTA 串口回复当前运行分区和 metadata
+  * @retval void
+  * @note   只在 OTA 空闲时由 ota_task() 调用；查询命令本身不回复 ACK/NACK。
+  */
+static void ota_send_running_info(void)
+{
+    ota_running_info_t info;
+    char response[OTA_QUERY_RESPONSE_SIZE];
+    int length;
+
+    if (!ota_get_running_info(&info)) {
+        return;
+    }
+
+    length = snprintf(response, sizeof(response),
+        "QMETA running=%lu next_run=%lu ota_flag=%lu image_size=%lu "
+        "image_crc32=0x%08lX version=%lu meta_ok=%u\r\n",
+        (unsigned long)info.running_partition,
+        (unsigned long)info.next_run,
+        (unsigned long)info.ota_flag,
+        (unsigned long)info.image_size,
+        (unsigned long)info.image_crc32,
+        (unsigned long)info.firmware_version,
+        (unsigned int)info.metadata_valid);
+
+    if (length > 0) {
+        ota_log(response);
+    }
 }
 
 /**
@@ -474,11 +607,13 @@ static bool ota_init_once(void)
     s_state = OTA_STATE_IDLE;
     s_events = 0U;
     s_event_size = 0U;
+    s_query_pending = false;
+    s_query_match = 0U;
     ota_reset_package_runtime();
 
     firmware_package_init();
     firmware_package_set_event_handler(ota_package_event_handler);
-    uart_rx_set_data_handler(firmware_package_feed);
+    uart_rx_set_data_handler(ota_uart_data_handler);
 
     if (!uart_rx_init(OTA_UART_HANDLE)) {
         return false;
@@ -516,6 +651,13 @@ void ota_task(void)
     if ((events & OTA_EVENT_SIZE) != 0U) {
         if (s_state == OTA_STATE_WAIT_SIZE) {
             ota_handle_size(size_value);
+        }
+    }
+
+    if (s_query_pending) {
+        s_query_pending = false;
+        if ((s_state == OTA_STATE_IDLE) && (events == 0U)) {
+            ota_send_running_info();
         }
     }
 

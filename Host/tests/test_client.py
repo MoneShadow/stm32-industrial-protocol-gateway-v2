@@ -1,5 +1,6 @@
 import struct
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -101,6 +102,43 @@ class FakeDeviceTransport:
                 return
 
 
+class FakeQueryTransport:
+    """按分块返回查询响应的最小串口模拟。"""
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.tx = bytearray()
+        self.flushed = 0
+
+    def wait_readable(self, timeout):
+        return None
+
+    def read_available(self):
+        if not self.chunks:
+            return b""
+        return self.chunks.pop(0)
+
+    def flush_input(self):
+        self.flushed += 1
+
+    def write(self, data):
+        self.tx.extend(data)
+
+
+class CancellingQueryTransport(FakeQueryTransport):
+    def __init__(self, cancel_event):
+        super().__init__([])
+        self.cancel_event = cancel_event
+
+    def wait_readable(self, timeout):
+        self.cancel_event.set()
+
+
+QUERY_LINE = (
+    "QMETA running=2 next_run=2 ota_flag=0 image_size=155800 "
+    "image_crc32=0xFA509736 version=0 meta_ok=1\r\n")
+
+
 class ClientTest(unittest.TestCase):
     def test_success(self):
         image = bytes((i * 7) & 0xFF for i in range(2500))
@@ -128,6 +166,48 @@ class ClientTest(unittest.TestCase):
             device, start_delay=0, finish_timeout=0.4)
         result = updater.update(image)
         self.assertEqual(result.status, client.STATUS_ACCEPTED)
+
+    def test_query_running_info(self):
+        transport = FakeQueryTransport([
+            b"booting\r\n",
+            b"QMETA running=2 next_run=2 ota_flag=0 image_size=155800 ",
+            b"image_crc32=0xFA509736 version=0 meta_ok=1\r\n",
+        ])
+        info = client.query_running_info(transport, timeout=0.2)
+        self.assertEqual(transport.tx, proto.METADATA_QUERY)
+        self.assertEqual(transport.flushed, 1)
+        self.assertEqual(info.running_partition, 2)
+        self.assertTrue(info.metadata_valid)
+        description = client.describe_running_info(info)
+        self.assertIn("当前运行分区：APP2（B）", description)
+        self.assertIn("建议发送的 OTA 镜像：APP1（A）", description)
+        self.assertIn("OTA_Flag=0", description)
+
+    def test_query_running_info_times_out(self):
+        transport = FakeQueryTransport([])
+        with self.assertRaises(client.OtaTimeoutError):
+            client.query_running_info(transport, timeout=0.02)
+
+    def test_query_running_info_can_be_cancelled(self):
+        cancel_event = threading.Event()
+        transport = CancellingQueryTransport(cancel_event)
+        with self.assertRaises(client.OtaError):
+            client.query_running_info(
+                transport, timeout=1.0, cancel_event=cancel_event)
+        self.assertTrue(cancel_event.is_set())
+
+    def test_query_running_info_rejects_bad_response(self):
+        transport = FakeQueryTransport([QUERY_LINE.replace("running=2", "running=9").encode()])
+        with self.assertRaises(client.OtaError):
+            client.query_running_info(transport, timeout=0.2)
+
+    def test_describe_invalid_metadata(self):
+        info = proto.parse_running_info_line(
+            "QMETA running=2 next_run=0 ota_flag=0 image_size=0 "
+            "image_crc32=0x0 version=0 meta_ok=0")
+        description = client.describe_running_info(info)
+        self.assertIn("建议发送的 OTA 镜像：APP1（A）", description)
+        self.assertIn("metadata：读取失败", description)
 
 
 if __name__ == "__main__":

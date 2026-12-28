@@ -22,6 +22,7 @@
 - 多条 TCP 连接、断开后重连都能正常工作；
 - 读寄存器不会经过 CAN，直接读网关里的缓存，所以响应很快；
 - 支持 A/B 双 APP 分区；通过 USART1 接收 OTA 固件，校验后写入外挂 SPI Flash staging；
+- 支持通过 USART1 的 `QMETA` 命令查询当前运行分区和 metadata；
 - Bootloader 支持整包 CRC32/向量表校验、成功跳转和失败回退；
 - 支持 `APP_SLOT=A/B` 分别构建 APP1/APP2。
 
@@ -33,6 +34,8 @@
 - 断开重连后再读正常；
 - 读 7 个寄存器返回值正确；
 - 通过 USART1 + 外挂 W25Q 模块完成正常 A/B OTA 升级，Bootloader 返回 `crc32_OK`。
+- 通过 `QMETA` 查询到当前运行分区和 metadata。
+- 查询功能启用后，使用默认 1024 字节分片完成 A→B 和 B→A OTA 回归。
 
 ### 它现在不做什么
 
@@ -372,6 +375,29 @@ PC OTA Host ──USART1──> gateway-f407 APP ──SPI1──> 外挂 W25Q s
 
 OTA 在 APP 侧的实现位于 `updata/`；通过 USART1 接收固件、写入外挂 Flash staging、写 metadata 后复位，由 Bootloader 搬运到目标分区。详细流程见根目录 [README](../README.md) 和 [Boot/README.md](../Boot/README.md)。
 
+### 运行分区查询
+
+Host 通过 USART1 发送：
+
+```text
+QMETA\r\n
+```
+
+APP 在当前 OTA 状态机空闲时回复：
+
+```text
+QMETA running=<1/2/0> next_run=<n> ota_flag=<n> image_size=<n> image_crc32=0x<8hex> version=<n> meta_ok=<0/1>\r\n
+```
+
+- `running`：当前实际运行分区，`1`=APP1，`2`=APP2，`0`=未知；
+- 当前分区优先用 `SCB->VTOR` 判断，异常时回退到编译时的 `APP_SLOT_A` / `APP_SLOT_B`；
+- metadata 通过已有的 `metadata_read()` 读取，`meta_ok=0` 表示读取失败；
+- OTA 擦除、接收等阶段收到查询会忽略；查询命令不含 `AA55`，不会启动固件包；
+- Bootloader 跳转后不再运行，因此查询由当前 APP 回答，而不是 Bootloader；
+- Host 根据 `running` 选择下一份镜像：当前 APP2 时发送 APP1 镜像，当前 APP1 时发送 APP2 镜像。
+
+> USART1 RX DMA 缓冲区 `UART_RX_DMA_BUFFER_SIZE` 当前为 2048 字节。最大 OTA 分片帧为 1032 字节，缓冲区必须大于一帧，避免单个分片跨越 DMA 完成事件后丢失尾部字节。不要改回 512 字节。
+
 ---
 
 ## 7. 代码是怎么分层的
@@ -435,13 +461,13 @@ gateway-f407/
 
 负责应用层 OTA：
 
-- `ota_task.c`：OTA 状态机，对外只暴露 `ota_task()`；
+- `ota_task.c`：OTA 状态机和分区查询，提供 `ota_task()` 与 `ota_get_running_info()`；
 - `protocol/`：AA55 固件包、分片 CRC16、ACK/NACK；
 - `uart_rx/` 和 `image_buffer/`：USART1 DMA 接收和缓存；
 - `bsp/`：外挂 W25Q、内部 Flash 和 metadata；
 - `crc/`：CRC16/CRC32。
 
-`UpdataTask` 负责周期调用 `ota_task()`，与 Modbus/CAN 业务任务并行运行。
+`UpdataTask` 负责周期调用 `ota_task()`，与 Modbus/CAN 业务任务并行运行；分区查询只在该任务空闲时回复，不会打断 OTA。
 
 ### 任务关系
 
@@ -550,7 +576,8 @@ python3 .scripts/flash.py --probe stlink
 - 7 个寄存器读回；
 - CAN 命令、状态、心跳和 ACK 收发；
 - Bootloader 搬运、整包 CRC32 和向量表校验；
-- 通过 USART1 + 外挂 W25Q 模块的正常 A/B OTA 升级。
+- 通过 USART1 + 外挂 W25Q 模块的正常 A/B OTA 升级；
+- Host 查询当前运行分区、启动自动查询和按钮 3 秒/OTA 门控。
 
 还需要继续做的：
 

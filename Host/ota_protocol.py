@@ -8,6 +8,8 @@ import struct
 from dataclasses import dataclass
 
 SOF = b"\xAA\x55"
+METADATA_QUERY = b"QMETA\r\n"
+METADATA_QUERY_PREFIX = "QMETA "
 EOT_FRAME = bytes((0xAA, 0x55, 0x04, 0x00, 0x00, 0x00, 0x31, 0x4E))
 FRAGMENT_MAX_PAYLOAD = 1024
 
@@ -64,6 +66,25 @@ class ImageInfo:
     crc32: int
     initial_msp: int
     reset_handler: int
+
+
+@dataclass(frozen=True)
+class RunningInfo:
+    running_partition: int
+    next_run: int
+    ota_flag: int
+    image_size: int
+    image_crc32: int
+    firmware_version: int
+    metadata_valid: bool
+
+
+def partition_name(partition: int) -> str:
+    """返回分区在界面/日志中的可读名称。"""
+    return {
+        1: "APP1（A）",
+        2: "APP2（B）",
+    }.get(partition, "未知")
 
 
 def _build_crc16_table() -> tuple[int, ...]:
@@ -180,4 +201,57 @@ def inspect_image(data: bytes, max_size: int = MAX_IMAGE_SIZE) -> ImageInfo:
         crc32=crc32(data),
         initial_msp=initial_msp,
         reset_handler=reset_handler,
+    )
+
+
+def parse_running_info_line(line: str) -> RunningInfo:
+    """解析 APP 返回的 QMETA 行。"""
+    tokens = line.strip().split()
+    if not tokens or tokens[0] != "QMETA":
+        raise ProtocolError("查询响应不是 QMETA 行")
+
+    fields = {}
+    for token in tokens[1:]:
+        if "=" not in token:
+            raise ProtocolError(f"查询响应字段格式错误: {token}")
+        key, value = token.split("=", 1)
+        fields[key] = value
+
+    required = (
+        "running",
+        "next_run",
+        "ota_flag",
+        "image_size",
+        "image_crc32",
+        "version",
+        "meta_ok",
+    )
+    missing = [key for key in required if key not in fields]
+    if missing:
+        raise ProtocolError("查询响应缺少字段: " + ", ".join(missing))
+
+    try:
+        running = int(fields["running"], 0)
+        next_run = int(fields["next_run"], 0)
+        ota_flag = int(fields["ota_flag"], 0)
+        image_size = int(fields["image_size"], 0)
+        image_crc32 = int(fields["image_crc32"], 0)
+        version = int(fields["version"], 0)
+        meta_ok = int(fields["meta_ok"], 0)
+    except ValueError as exc:
+        raise ProtocolError("查询响应字段值无法解析") from exc
+
+    if running not in (0, 1, 2):
+        raise ProtocolError(f"查询响应 running 值非法: {running}")
+    if meta_ok not in (0, 1):
+        raise ProtocolError(f"查询响应 meta_ok 值非法: {meta_ok}")
+
+    return RunningInfo(
+        running_partition=running,
+        next_run=next_run,
+        ota_flag=ota_flag,
+        image_size=image_size,
+        image_crc32=image_crc32,
+        firmware_version=version,
+        metadata_valid=bool(meta_ok),
     )

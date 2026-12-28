@@ -17,7 +17,7 @@
 - `Boot/`：网关板 Bootloader，负责读取 metadata、从外挂 SPI Flash 搬运固件并跳转 APP；
 - `gateway-f407/`：F407 网关应用，运行 FreeRTOS + lwIP，提供 Modbus TCP 服务、CAN 收发和 OTA 接收；
 - `node-f103/`：F103 下位机，裸机运行，接收 CAN 命令，控制风扇/LED，采集传感器；
-- `Host/`：**OTA 上位机**，Python + PySide6，同时支持命令行模式；
+- `Host/`：**OTA 上位机**，Python + PySide6，同时支持命令行模式；可查询当前运行分区；
 - `host-computer/`：**Modbus 上位机**，Python + PySide6，显示状态、控制风扇和 LED；
 - `Test/`：不依赖界面的 Modbus TCP 测试脚本，方便先验证通信。
 
@@ -32,12 +32,13 @@
 - F407 支持 A/B 双 APP 分区，Bootloader 支持升级成功跳转和失败回退；
 - 通过 USART1 接收 OTA 固件，校验分片 CRC16、整包 CRC32，写入外挂 SPI Flash staging；
 - `Host/` 提供 OTA 固件发送、进度、日志和最终结果判定；
+- Host 支持查询当前运行的 APP 分区和 metadata，用于判断下一次应发送 A 还是 B 镜像；
 - 主机侧 OTA 协议与状态机有单元测试。
 
 ### 暂时不做什么
 
 - 不是量产项目，没有登录、权限、固件签名、加密；
-- Bootloader 本身不直接提供 UART 下载功能，只负责搬运 APP 写好的 staging 固件；
+- Bootloader 本身不直接提供 UART 下载功能，只负责搬运 APP 写好的 staging 固件，也不响应分区查询；
 - 不支持 Bootloader 自升级；
 - 没有掉电保存，重启后寄存器恢复默认值；
 - 温度和光照目前是 **ADC 原始值**，还没有做传感器标定；
@@ -95,7 +96,7 @@ PC 上有两个不同的上位机：
 | `Boot/` | F407 内部 Flash `0x08000000` | 启动引导、A/B 分区搬运和 CRC/向量校验 |
 | `gateway-f407/` | F407 APP1/APP2 | Modbus TCP + CAN 网关 + OTA 接收 |
 | `node-f103/` | F103 | CAN 从机、执行器控制、传感器采集 |
-| `Host/` | PC | OTA 固件发送和结果确认 |
+| `Host/` | PC | 当前分区查询、OTA 固件发送和结果确认 |
 | `host-computer/` | PC | Modbus TCP 状态显示和风扇/LED 控制 |
 | `Test/` | PC | Modbus TCP 命令行测试工具 |
 
@@ -245,6 +246,12 @@ OTA Host 是 `Host/`，不是 `host-computer/`。GUI 需要 PySide6，命令行�
 ```bash
 cd Host
 python3 ota_host.py
+```
+
+GUI 启动后会自动查询一次当前运行分区；查询按钮在启动后 3 秒内和 OTA 期间不可用。当前运行 APP1 时应发送 APP B 镜像，当前运行 APP2 时应发送 APP A 镜像。也可以先单独查询：
+
+```bash
+python3 ota_host.py --query --port /dev/ttyACM0
 ```
 
 命令行升级（同样在 `Host` 目录执行）：
@@ -414,7 +421,7 @@ metadata 位于内部 Flash `0x08010000`，包含 5 个 32 位字段：
 | `image_crc32` | 整包 CRC32，算法为 CRC-32/MPEG-2 |
 | `firmware_version` | 固件版本；当前固定为 0 |
 | `OTA_Flag` | 0=无待升级；1=有待升级 |
-| `next_run` | 下一个 Bootloader 目标分区：1=APP1，2=APP2 |
+| `next_run` | Bootloader 优先启动的分区，同时也是 OTA 待升级目标：1=APP1，2=APP2 |
 
 APP 准备升级时写入：
 
@@ -428,7 +435,26 @@ firmware_version = 0
 
 Bootloader 成功后写回 `OTA_Flag=0`、`next_run=目标分区`；失败时写回 `OTA_Flag=0`、`next_run=回退分区`，再跳回可用的 APP。
 
-### 6.3 升级流程
+`OTA_Flag=1` 时，`next_run` 是本次待升级目标；无待升级时，`next_run` 通常等于当前运行分区。因此升级前要发送哪个 A/B 镜像，应以当前运行分区为准，不能把空闲时的 `next_run` 当作下一次升级目标。
+
+### 6.3 查询当前运行分区
+
+当前运行的 APP 通过 USART1 响应 ASCII 命令 `QMETA\r\n`：
+
+```text
+QMETA running=2 next_run=2 ota_flag=0 image_size=155800 image_crc32=0xFA509736 version=0 meta_ok=1
+```
+
+- `running`：当前运行分区，`1`=APP1，`2`=APP2，`0`=未知；
+- 当前分区优先由 APP 的 `SCB->VTOR` 判断，异常时回退到编译槽位；
+- metadata 来自 `metadata_read()`，`meta_ok=0` 表示读取失败；
+- APP 只在 OTA 空闲时响应查询；OTA 进行中收到查询会忽略；
+- 查询命令不含 `AA55`，不会进入固件包流程；
+- Bootloader 跳转后不再运行，查询必须由当前 APP 回答。
+
+### 6.4 升级流程
+
+升级前先用 Host 查询当前运行分区：当前运行 APP1 时发送 APP2 镜像，当前运行 APP2 时发送 APP1 镜像。
 
 1. 当前 APP 通过 USART1 接收 Host 的固件；
 2. APP 按分片校验 CRC16，把有效 payload 写入外挂 Flash staging；
@@ -440,7 +466,15 @@ Bootloader 成功后写回 `OTA_Flag=0`、`next_run=目标分区`；失败时写
 
 只有当 APP1、APP2 的向量表都无效时，Bootloader 才会停留在启动状态；metadata 写入失败时会打印日志并尽量跳转可用 APP。
 
-### 6.4 协议摘要
+### 6.5 协议摘要
+
+运行分区查询：
+
+```text
+Host -> APP: QMETA\r\n
+APP -> Host: QMETA running=<1/2/0> next_run=<n> ota_flag=<n> image_size=<n> \
+             image_crc32=0x<8hex> version=<n> meta_ok=<0/1>\r\n
+```
 
 ```text
 开始:      AA 55
@@ -493,6 +527,8 @@ Bootloader 成功后写回 `OTA_Flag=0`、`next_run=目标分区`；失败时写
 - Bootloader 启动、A/B 分区搬运、整包 CRC32 校验、向量表校验和 metadata 写回；
 - 通过 USART1 进行的正常 A/B OTA 升级；
 - OTA Host 的 GUI、命令行模式和主机侧单元测试；
+- Host 启动自动查询当前运行分区、查询按钮 3 秒门控和 OTA 期间禁用；
+- 在查询功能启用后，使用默认 1024 字节分片完成 A→B 和 B→A OTA 回归；
 - F407 网关的 Modbus TCP 服务、设备缓存、CAN 收发；
 - F103 的状态帧、心跳、ACK、风扇 PWM 和 LED 控制；
 - Modbus 上位机源码、命令行测试工具和编译/烧录脚本。
@@ -544,6 +580,7 @@ Bootloader 成功后写回 `OTA_Flag=0`、`next_run=目标分区`；失败时写
 
 - 确认已经烧录 `Boot/` 中的 Bootloader，不能只烧网关 APP；
 - 确认 APP A 烧录在 APP1，且 `APP_SLOT` 和 `next_run` 对应；
+- 升级前先确认当前运行分区，并发送另一个分区对应 `APP_SLOT` 构建的镜像；
 - 检查 metadata 是否残留旧状态；
 - 确认 `Boot/` 使用的是网关板副本，而不是其他板子的旧 Bootloader。
 

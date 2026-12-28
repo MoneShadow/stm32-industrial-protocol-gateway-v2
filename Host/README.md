@@ -2,14 +2,14 @@
 
 面向本工程自定义 OTA 协议的 PC 上位机，提供 PySide6 (Qt) 图形界面和命令行模式。
 
-上位机只负责发送固件和接收应答/日志；目标 A/B 分区由设备根据 metadata 的 `next_run` 决定。
+上位机负责发送固件、接收应答/日志，也可以查询当前运行的 APP 分区和 metadata。目标 A/B 分区仍由设备根据 metadata 的 `next_run` 决定；查询结果用于帮助选择应发送的 APP1/APP2 镜像。
 
 ## 文件说明
 
 - `ota_host.py`：程序入口，默认启动 Qt GUI；`--cli` 启动命令行模式。
-- `ota_host_qt.py`：PySide6 (Qt) 图形界面和 `OtaWorker` 升级线程。
-- `ota_client.py`：OTA 状态机（开始、size、分片、整包 CRC32、EOT、等待设备日志）。
-- `ota_protocol.py`：CRC16/CRC32、分片帧、ACK/NACK 帧和镜像向量表检查。
+- `ota_host_qt.py`：PySide6 (Qt) 图形界面、`OtaWorker` 升级线程和 `OtaQueryWorker` 查询线程。
+- `ota_client.py`：OTA 状态机（开始、size、分片、整包 CRC32、EOT、等待设备日志）和运行分区查询。
+- `ota_protocol.py`：CRC16/CRC32、分片帧、ACK/NACK 帧、镜像向量表检查和 `QMETA` 响应解析。
 - `serial_transport.py`：串口传输层。Linux 下直接使用 `termios`；安装过 `pyserial` 时优先使用 `pyserial`。
 - `tests/`：主机侧协议和状态机单元测试。
 
@@ -53,10 +53,21 @@ python3 ota_host.py
 界面支持：
 
 - 串口列表刷新；
+- 启动后自动查询一次当前运行分区；
+- “查询当前分区”按钮和查询结果显示；
 - 固件大小、CRC32、MSP、Reset_Handler 检查；
 - 分片进度条；
 - 设备日志显示；
 - 升级结果确认（`crc32_OK`）或待确认提示。
+
+查询按钮的交互限制：
+
+- 程序启动后的 3 秒内不可用；
+- OTA 升级期间不可用；
+- 查询线程正在运行时不可用；
+- 只有当前没有 OTA 任务且没有查询正在运行时才可用。
+
+查询使用独立的后台线程，不改变 OTA 数据通路。如果点击“开始升级”时查询还在进行，上位机会先取消查询，等查询线程结束后再启动 OTA，确保 OTA 优先。OTA 流程结束后，界面会提示重新查询当前运行分区。
 
 ### 命令行
 
@@ -81,13 +92,42 @@ python3 ota_host.py --cli --port /dev/ttyACM0 --image /path/to/app.bin
 - `2`：协议发送完成，但没有捕获到最终 bootloader 日志；
 - `1`：升级失败或参数/串口错误。
 
+### 查询当前运行分区（命令行）
+
+查询模式不需要指定 `--image`，也不会发送固件；`--query` 隐含命令行模式，不需要再加 `--cli`：
+
+```bash
+python3 ota_host.py --query --port /dev/ttyACM0
+```
+
+可选参数：
+
+```text
+--baud 115200
+--query-timeout 1.0
+```
+
+输出包含当前运行分区、建议发送的 OTA 镜像和 metadata。退出码：
+
+- `0`：查询成功；
+- `1`：查询失败或参数/串口错误。
+
+`--query` 与 `--image` 不能同时使用。
+
 ### 串口权限
 
 Linux 下当前用户需要能打开串口，例如需要加入 `dialout` 组，或者使用有权限的设备路径。
 
 ## 固件文件要求
 
-上位机发送的是原始 `.bin` 固件，不是 `.elf`。设备根据 metadata 的 `next_run` 选择目标槽位，上位机不需要选择 A/B。
+上位机发送的是原始 `.bin` 固件，不是 `.elf`，也不需要在界面里填写 A/B 槽位。升级前先查询当前运行分区，再发送另一个分区的镜像：
+
+| 当前运行分区 | 应发送的镜像 |
+|---|---|
+| APP1（A） | 用 `APP_SLOT=B` 构建的 APP2（B）镜像 |
+| APP2（B） | 用 `APP_SLOT=A` 构建的 APP1（A）镜像 |
+
+当前运行的 APP 会根据自身编译槽位把 metadata 的 `next_run` 写成另一分区；发送错误槽位构建的镜像时，Bootloader 的目标向量表检查会失败并回退，仍应先用查询确认，避免无效升级。
 
 在工作区中构建 B 槽位 `.bin` 的示例（在 `Host` 目录执行）：
 
@@ -113,6 +153,22 @@ cd ../Host
 目标槽位是否匹配由设备 bootloader 在搬运后再次检查。
 
 ## 协议概要
+
+### 运行分区查询
+
+```text
+Host -> APP: QMETA\r\n
+APP -> Host: QMETA running=<1/2/0> next_run=<n> ota_flag=<n> image_size=<n> \
+             image_crc32=0x<8hex> version=<n> meta_ok=<0/1>\r\n
+```
+
+- `running`：当前运行分区，`1`=APP1，`2`=APP2，`0`=未知；
+- 当前分区由 APP 根据 `SCB->VTOR` 判断，异常时回退到编译槽位；
+- `meta_ok=0` 表示 APP 读取 metadata 失败，其余 metadata 字段为 0；
+- 查询只在 APP 的 OTA 状态机空闲时响应，OTA 期间忽略查询；
+- 查询命令不含 `AA55`，不会进入固件接收流程；Bootloader 不响应查询。
+
+### OTA 协议
 
 ```text
 开始:      AA 55                              -> 设备回 start ACK
@@ -146,6 +202,8 @@ cd ../Host
 - 串口打开后默认等待 0.3 秒再发送开始标志，避免设备刚复位时吞掉起始帧。
 - 升级过程中不要同时用其它程序占用串口。
 - GUI 需要图形环境；无桌面环境可以使用 `--cli` 模式。
+- 查询需要当前 APP 已启动并空闲；设备在 Bootloader 或 OTA 期间不会响应查询。
+- 查询响应使用同一 USART1，但上位机只在 OTA 空闲时发送 `QMETA`。
 
 ## 测试
 
@@ -154,6 +212,8 @@ cd ../Host
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+当前共 18 项主机侧测试，覆盖协议、升级状态机、`QMETA` 响应解析、查询超时/取消和查询结果显示。
 
 ## 相关文档
 

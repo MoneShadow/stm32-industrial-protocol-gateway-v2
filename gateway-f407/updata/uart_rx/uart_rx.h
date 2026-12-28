@@ -29,7 +29,12 @@
  */
 
 #ifndef UART_RX_DMA_BUFFER_SIZE
-#define UART_RX_DMA_BUFFER_SIZE 512U
+/*
+ * 最大 OTA 分片帧为 6 + 1024 + 2 = 1032 字节。
+ * DMA 缓冲区必须大于一帧，避免在一个分片中间触发 DMA 传输完成并重装；
+ * 之前使用 512 字节时，1024 字节分片会在 DMA 边界后丢失尾字节。
+ */
+#define UART_RX_DMA_BUFFER_SIZE 2048U
 #endif
 
 typedef void (*uart_rx_data_handler_t)(const uint8_t *data, size_t len);
