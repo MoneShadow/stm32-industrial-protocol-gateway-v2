@@ -142,4 +142,4 @@ crc32_OK
 
 - [工作区总 README](../README.md)
 - [APP 区 README](../gateway-f407/README.md)
-- Host 上位机位于原 `bootloader_V2/Host` 目录（本仓库未包含）。
+- [Host 上位机 README](../Host/README.md)

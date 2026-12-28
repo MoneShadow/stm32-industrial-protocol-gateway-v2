@@ -12,3 +12,6 @@ host-computer/dist/*
 host-computer/main.spec
 
 **/build_B/
+
+Host/__pycache__/
+Host/tests/__pycache__/
